@@ -27,8 +27,9 @@ type daemonState struct {
 	RuntimeWanted bool   `json:"runtimeWanted"`
 }
 type controller struct {
-	dir  string
-	boot func() (string, error)
+	dir     string
+	boot    func() (string, error)
+	syncDir func(string) error
 }
 
 func bootSession() (string, error) {
@@ -46,7 +47,11 @@ func (d controller) locked(name string, fn func() error) error {
 	if err := os.MkdirAll(d.dir, 0700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(d.dir, name), os.O_CREATE|os.O_RDWR, 0600)
+	path := filepath.Join(d.dir, name)
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0600)
+	}
 	if err != nil {
 		return err
 	}
@@ -57,7 +62,19 @@ func (d controller) locked(name string, fn func() error) error {
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return fn()
 }
-func (d controller) update(change func(*daemonState)) error {
+func (d controller) update(change func(*daemonState)) error { return d.transact(change, false) }
+func (d controller) syncStateDir() error {
+	if d.syncDir != nil {
+		return d.syncDir(d.dir)
+	}
+	dir, err := os.Open(d.dir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+func (d controller) transact(change func(*daemonState), readOnly bool) error {
 	return d.locked("state.lock", func() error {
 		boot, err := d.boot()
 		if err != nil {
@@ -81,12 +98,22 @@ func (d controller) update(change func(*daemonState)) error {
 		} else if !os.IsNotExist(err) {
 			return err
 		}
+		before := s
+		existed := err == nil
 		if s.BootSessionID != boot {
 			s.RuntimeWanted = s.BootEnabled
 			s.BootSessionID = boot
 		}
 		if change != nil {
 			change(&s)
+		}
+		if existed && s == before {
+			if !readOnly {
+				if err = d.syncStateDir(); err != nil {
+					return fmt.Errorf("state visible but durability uncertain; retry: %w", err)
+				}
+			}
+			return nil
 		}
 		data, err = json.Marshal(s)
 		if err != nil {
@@ -114,16 +141,14 @@ func (d controller) update(change func(*daemonState)) error {
 		if err = os.Rename(name, filepath.Join(d.dir, "state.json")); err != nil {
 			return err
 		}
-		dir, err := os.Open(d.dir)
-		if err != nil {
-			return err
+		if err = d.syncStateDir(); err != nil {
+			return fmt.Errorf("state visible but durability uncertain; retry: %w", err)
 		}
-		defer dir.Close()
-		return dir.Sync()
+		return nil
 	})
 }
 func (d controller) state() (s daemonState, err error) {
-	err = d.update(func(v *daemonState) { s = *v })
+	err = d.transact(func(v *daemonState) { s = *v }, true)
 	return
 }
 
@@ -184,7 +209,9 @@ func (d controller) command(ctx context.Context, name string, l launchBoundary) 
 				}
 				pid = -1
 			}
+			kicked := false
 			if pid == 0 {
+				kicked = true
 				if err = l.kick(); err != nil {
 					return err
 				}
@@ -197,6 +224,12 @@ func (d controller) command(ctx context.Context, name string, l launchBoundary) 
 				pid, err = l.runningPID()
 				if err != nil {
 					return err
+				}
+				if pid == 0 && !kicked && oldPID == 0 {
+					if err = l.kick(); err != nil {
+						return err
+					}
+					kicked = true
 				}
 				if pid != 0 && pid != oldPID && l.ready(pid) {
 					return nil
@@ -247,26 +280,88 @@ func (l systemLaunch) stop() error {
 	_, err := launch("kill", "SIGTERM", "system/"+daemonLabel)
 	return err
 }
+
+type readinessRecord struct {
+	PID  int    `json:"pid"`
+	Lock string `json:"lock"`
+}
+type readiness struct {
+	dir  string
+	file *os.File
+	pid  int
+}
+
+func newReadiness(dir string, pid int) (*readiness, error) {
+	f, err := os.CreateTemp(dir, ".ready-lock-")
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	return &readiness{dir, f, pid}, nil
+}
+func (r *readiness) close() { name := r.file.Name(); r.file.Close(); os.Remove(name) }
+func (r *readiness) mark() error {
+	data, err := json.Marshal(readinessRecord{r.pid, filepath.Base(r.file.Name())})
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(r.dir, ".ready-marker-")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, filepath.Join(r.dir, "ready"))
+}
 func (l systemLaunch) ready(pid int) bool {
 	b, err := os.ReadFile(filepath.Join(l.dir, "ready"))
-	return err == nil && string(b) == strconv.Itoa(pid)
+	if err != nil {
+		return false
+	}
+	var record readinessRecord
+	if json.Unmarshal(b, &record) != nil || record.PID != pid || !strings.HasPrefix(record.Lock, ".ready-lock-") || filepath.Base(record.Lock) != record.Lock {
+		return false
+	}
+	f, err := os.Open(filepath.Join(l.dir, record.Lock))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return false
+	}
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
 }
 
 type readyWriter struct {
-	out io.Writer
-	dir string
+	out    io.Writer
+	ready  *readiness
+	errout io.Writer
 }
 
 func (w readyWriter) Write(p []byte) (int, error) {
 	n, err := w.out.Write(p)
 	if strings.HasPrefix(string(p), "listening ") {
-		if e := os.WriteFile(filepath.Join(w.dir, "ready"), []byte(strconv.Itoa(os.Getpid())), 0600); e != nil {
-			fmt.Fprintf(os.Stderr, "write readiness marker: %v\n", e)
+		if e := w.ready.mark(); e != nil {
+			fmt.Fprintf(w.errout, "write readiness marker: %v\n", e)
 		}
 	}
 	return n, err
 }
-func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
+func runDaemon(ctx context.Context, d controller, out, errout io.Writer, interval time.Duration, serve func(context.Context) int) int {
 	s, err := d.state()
 	if err != nil {
 		fmt.Fprintf(errout, "daemon state: %v\n", err)
@@ -275,11 +370,43 @@ func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
 	if !s.RuntimeWanted {
 		return 0
 	}
-	if err = os.Remove(filepath.Join(d.dir, "ready")); err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(errout, "clear readiness: %v\n", err)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	observerDone := make(chan struct{})
+	defer func() { close(done); <-observerDone }()
+	observeErr := make(chan error, 1)
+	go func() {
+		defer close(observerDone)
+		timer := time.NewTicker(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-runCtx.Done():
+				return
+			case <-timer.C:
+				current, err := d.state()
+				if err != nil {
+					observeErr <- err
+					cancel()
+					return
+				}
+				if !current.RuntimeWanted {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	code := serve(runCtx)
+	select {
+	case err := <-observeErr:
+		fmt.Fprintf(errout, "cannot observe daemon state: %v\n", err)
 		return 1
+	default:
 	}
-	code := cli.Run(ctx, []string{"serve", "-config", filepath.Join(d.dir, "config.yml"), "-listen", "127.0.0.1:53"}, readyWriter{out, d.dir}, errout, version)
 	if code == 0 {
 		s, err = d.state()
 		if err != nil || s.RuntimeWanted {
@@ -288,6 +415,17 @@ func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
 		}
 	}
 	return code
+}
+func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
+	return runDaemon(ctx, d, out, errout, time.Second, func(ctx context.Context) int {
+		r, err := newReadiness(d.dir, os.Getpid())
+		if err != nil {
+			fmt.Fprintf(errout, "readiness lock: %v\n", err)
+			return 1
+		}
+		defer r.close()
+		return cli.Run(ctx, []string{"serve", "-config", filepath.Join(d.dir, "config.yml"), "-listen", "127.0.0.1:53"}, readyWriter{out, r, errout}, errout, version)
+	})
 }
 func daemonControl(ctx context.Context, args []string, out, errout io.Writer) int {
 	if len(args) != 1 {
