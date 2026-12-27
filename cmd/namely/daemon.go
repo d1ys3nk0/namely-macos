@@ -193,6 +193,10 @@ func (d controller) command(ctx context.Context, name string, l launchBoundary) 
 		case "start", "restart", "stop":
 			want := name != "stop"
 			if !want && d.dns != nil {
+				// Keep the listener up until all owned entries are restored.
+				if err := d.update(func(s *daemonState) { s.AutoDNS = false }); err != nil {
+					return err
+				}
 				if err := d.dns.restore(); err != nil {
 					return fmt.Errorf("restore DNS: %w", err)
 				}
@@ -261,10 +265,15 @@ func (d controller) command(ctx context.Context, name string, l launchBoundary) 
 				}
 				if pid != 0 && pid != oldPID && l.ready(pid) {
 					if d.dns != nil {
-						if err := d.dns.acquire(); err != nil {
+						return d.dns.acquireAndActivate(func() error {
+							err := d.update(func(s *daemonState) { s.AutoDNS = true })
+							if err != nil {
+								if fenceErr := d.update(func(s *daemonState) { s.AutoDNS = false }); fenceErr != nil {
+									return errors.Join(err, fmt.Errorf("disable DNS reconciliation: %w", fenceErr))
+								}
+							}
 							return err
-						}
-						return d.update(func(s *daemonState) { s.AutoDNS = true })
+						})
 					}
 					return nil
 				}

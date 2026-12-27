@@ -112,13 +112,18 @@ func cloneDNS(s dnsSnapshot) dnsSnapshot {
 	}
 	return n
 }
-func (o dnsOwner) acquire() error {
+func (o dnsOwner) acquire() error { return o.acquireAndActivate(nil) }
+
+// An explicit start commits ownership only after the reconciliation intent is
+// persisted. Rollback only entries added by this attempt, keeping prior ownership.
+func (o dnsOwner) acquireAndActivate(activate func() error) error {
 	return (controller{dir: o.dir}).locked("dns.lock", func() error {
 		j, err := o.journal()
 		if err != nil {
 			return err
 		}
-		return o.prefs.Transaction(func(current dnsSnapshot) (dnsSnapshot, error) {
+		prior := len(j.Entries)
+		err = o.prefs.Transaction(func(current dnsSnapshot) (dnsSnapshot, error) {
 			known := map[dnsServiceID]dnsAddresses{}
 			for _, e := range j.Entries {
 				known[e.ID] = e.Before
@@ -152,43 +157,65 @@ func (o dnsOwner) acquire() error {
 			}
 			return next, nil
 		})
+		if activate == nil {
+			return err
+		}
+		if err == nil {
+			err = activate()
+		}
+		if err != nil {
+			if rollbackErr := o.restoreEntries(prior); rollbackErr != nil {
+				return errors.Join(err, fmt.Errorf("DNS rollback incomplete: %w", rollbackErr))
+			}
+		}
+		return err
 	})
 }
 func (o dnsOwner) restore() error {
 	return (controller{dir: o.dir}).locked("dns.lock", func() error {
-		j, err := o.journal()
-		if err != nil {
-			return err
-		}
-		if len(j.Entries) == 0 {
-			return nil
-		}
-		incomplete := false
-		err = o.prefs.Transaction(func(current dnsSnapshot) (dnsSnapshot, error) {
-			next := cloneDNS(current)
-			for _, e := range j.Entries {
-				v, ok := current[e.ID]
-				if !ok {
-					incomplete = true
-					continue
-				}
-				if localDNS(v) {
-					next[e.ID] = e.Before
-				} else if !reflect.DeepEqual(v, e.Before) {
-					incomplete = true
-				}
-			}
-			return next, nil
-		})
-		if err != nil {
-			return err
-		}
-		if incomplete {
-			return errors.New("DNS restoration incomplete: service missing or changed by another owner")
-		}
-		if err = os.Remove(filepath.Join(o.dir, "dns-journal.json")); err != nil {
-			return err
-		}
-		return syncDNSDir(o.dir)
+		return o.restoreEntries(0)
 	})
+}
+
+// restoreEntries runs under dns.lock and preserves the first keep journal entries.
+func (o dnsOwner) restoreEntries(keep int) error {
+	j, err := o.journal()
+	if err != nil {
+		return err
+	}
+	if len(j.Entries) <= keep {
+		return syncDNSDir(o.dir)
+	}
+	pending := dnsJournal{Entries: append([]dnsEntry(nil), j.Entries[:keep]...)}
+	err = o.prefs.Transaction(func(current dnsSnapshot) (dnsSnapshot, error) {
+		next := cloneDNS(current)
+		for _, e := range j.Entries[keep:] {
+			v, ok := current[e.ID]
+			switch {
+			case ok && localDNS(v):
+				next[e.ID] = e.Before
+			case !ok || !reflect.DeepEqual(v, e.Before):
+				pending.Entries = append(pending.Entries, e)
+			}
+		}
+		return next, nil
+	})
+	if err != nil {
+		return err
+	}
+	switch {
+	case len(pending.Entries) == 0:
+		if err = os.Remove(filepath.Join(o.dir, "dns-journal.json")); err == nil {
+			err = syncDNSDir(o.dir)
+		}
+	case len(pending.Entries) < len(j.Entries):
+		err = o.save(pending)
+	}
+	if err != nil {
+		return fmt.Errorf("persist DNS restoration progress: %w", err)
+	}
+	if len(pending.Entries) > keep {
+		return errors.New("DNS restoration incomplete: service missing or changed by another owner")
+	}
+	return nil
 }
