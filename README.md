@@ -20,11 +20,16 @@ The second proxy is the local Go download cache; it must already contain the pin
 On macOS with Xcode Command Line Tools, build an unsigned, unnotarized universal package from the pinned dependency:
 
 ```sh
-GOPROXY="file:///tmp/namely-core-proxy,file://$(go env GOPATH)/pkg/mod/cache/download" \
+NAMELY_CORE_REPO=/path/to/namely-core \
+  GOPROXY="file:///tmp/namely-core-proxy,file://$(go env GOPATH)/pkg/mod/cache/download" \
   GOSUMDB=off scripts/build-pkg.sh v0.1.0-rc.1 /tmp/namely-v0.1.0-rc.1.pkg
 ```
 
-The version argument is embedded in both architecture slices and recorded in the package metadata without its leading `v`. The package contains one executable and a LaunchDaemon definition in its installer scripts. Expand a built package with `pkgutil --expand` for offline inspection.
+The version and Git revision are embedded in both architecture slices, and the version is recorded in package metadata without its leading `v`. The builder writes a `.sha256` companion and bundles source and dependency licenses in the package scripts. Verify the checksum with `shasum -a 256 -c` from the artifact directory. The Core license is taken from its verified public MIT root commit for the current unpublished pin; revisit this source when updating Core. Expand a built package with `pkgutil --expand` to inspect its scripts, licenses and revision.
+
+This is an unsigned and unnotarized release candidate. Installation, launchd behavior, reboot recovery and coexistence with VPNs have not been accepted on a disposable Mac. Gatekeeper may prevent installation; do not treat this candidate as a stable release. Publication requires separate authorization. Before publication, a local release tag must name the exact candidate and `scripts/release.sh check v0.1.0-rc.1` must confirm that the tag does not already exist on origin; branch builds fail the gate. The check itself does not create a tag or publish artifacts.
+
+Keep a verified previous package and its checksum before upgrading. If automatic rollback fails or installation is interrupted, inspect the Installer and Namely logs, retain the `.namely-backup-*` directories, and use the previously verified package to recover after resolving the reported failure. Actual installation, upgrade and rollback remain unverified on macOS; approve those operations independently on an authorized disposable machine.
 
 Install on the startup volume. The unified executable is `/Library/Namely/namely` and the job definition is `/Library/LaunchDaemons/org.namely.daemon.plist`. Installer uses root-owned program and job files with modes `0755` and `0644`. The private state directory is `/Library/Application Support/Namely` with mode `0700`. Existing configuration must be root-owned and writable only by root. Fresh installation leaves runtime and boot intent off and leaves DNS untouched, with or without a profile at `/Library/Application Support/Namely/config.yml`. To use the CLI from any directory, invoke its full path or add `/Library/Namely` to your PATH.
 
