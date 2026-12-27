@@ -37,14 +37,34 @@ static char *bsd(dnsctx *c,int i) { SCNetworkInterfaceRef x=SCNetworkServiceGetI
 static int enabled(dnsctx *c,int i) { return SCNetworkServiceGetEnabled(svc(c,i)); }
 static int underlying(dnsctx *c,int i) { SCNetworkInterfaceRef x=SCNetworkServiceGetInterface(svc(c,i)); return !x || SCNetworkInterfaceGetInterface(x)!=NULL; }
 static SCNetworkProtocolRef protocol(dnsctx *c,int i) { return SCNetworkServiceCopyProtocol(svc(c,i),kSCNetworkProtocolTypeDNS); }
-static int hasconfig(SCNetworkProtocolRef p) { return SCNetworkProtocolGetConfiguration(p) != NULL; }
+static CFDictionaryRef getconfig(SCNetworkProtocolRef p) { return SCNetworkProtocolGetConfiguration(p); }
+static int rawempty(CFTypeRef root, CFStringRef id) {
+ if (!root || CFGetTypeID(root)!=CFDictionaryGetTypeID() || !id || CFStringGetLength(id)==0) return 0;
+ CFTypeRef service=CFDictionaryGetValue((CFDictionaryRef)root,id);
+ if (!service || CFGetTypeID(service)!=CFDictionaryGetTypeID()) return 0;
+ CFTypeRef dns=CFDictionaryGetValue((CFDictionaryRef)service,kSCEntNetDNS);
+ return dns && CFGetTypeID(dns)==CFDictionaryGetTypeID() && CFDictionaryGetCount((CFDictionaryRef)dns)==0;
+}
+static int rawemptyservice(dnsctx *c,int i) {
+ return rawempty(SCPreferencesGetValue(c->prefs,kSCPrefNetworkServices),SCNetworkServiceGetServiceID(svc(c,i)));
+}
+static int fixtureempty(int mode) {
+ CFMutableDictionaryRef root=CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
+ CFMutableDictionaryRef service=CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
+ CFMutableDictionaryRef dns=CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
+ if(mode==1) CFDictionarySetValue(dns,CFSTR("x"),CFSTR("value"));
+ if(mode!=2) CFDictionarySetValue(service,kSCEntNetDNS,mode==4 ? (CFTypeRef)CFSTR("bad") : (CFTypeRef)dns);
+ if(mode!=3) CFDictionarySetValue(root,CFSTR("service"),mode==5 ? (CFTypeRef)CFSTR("bad") : (CFTypeRef)service);
+ int result=rawempty(mode==6 ? (CFTypeRef)CFSTR("bad") : (CFTypeRef)root,CFSTR("service"));
+ CFRelease(dns); CFRelease(service); CFRelease(root); return result;
+}
 static int protocolenabled(SCNetworkProtocolRef p) { return SCNetworkProtocolGetEnabled(p); }
-static int scoped(SCNetworkProtocolRef p) {
- if (!p) return 0; CFDictionaryRef d=SCNetworkProtocolGetConfiguration(p); if(!d) return 0;
+static int scoped(CFDictionaryRef d) {
+ if (!d) return 0;
  return CFDictionaryContainsKey(d,kSCPropNetDNSSupplementalMatchDomains) || CFDictionaryContainsKey(d,kSCPropNetDNSSupplementalMatchOrders) || CFDictionaryContainsKey(d,kSCPropInterfaceName) || CFDictionaryContainsKey(d,CFSTR("Scoped"));
 }
-static int addresses(SCNetworkProtocolRef p, CFArrayRef *a) {
- *a=NULL; if(!p) return 0; CFDictionaryRef d=SCNetworkProtocolGetConfiguration(p); if(!d) return 0;
+static int addresses(CFDictionaryRef d, CFArrayRef *a) {
+ *a=NULL; if(!d) return 0;
  CFTypeRef v=CFDictionaryGetValue(d,kSCPropNetDNSServerAddresses); if(!v) return 0;
  if(CFGetTypeID(v)!=CFArrayGetTypeID()) return -1; *a=(CFArrayRef)v; return 1;
 }
@@ -52,8 +72,8 @@ static int arrcount(CFArrayRef a) { return (int)CFArrayGetCount(a); }
 static char *arrstr(CFArrayRef a,int i) { return str((CFStringRef)CFArrayGetValueAtIndex(a,i)); }
 static CFMutableArrayRef newarr(void) { return CFArrayCreateMutable(NULL,0,&kCFTypeArrayCallBacks); }
 static int appendstr(CFMutableArrayRef a,const char *s) { CFStringRef v=CFStringCreateWithCString(NULL,s,kCFStringEncodingUTF8); if(!v) return 0; CFArrayAppendValue(a,v); CFRelease(v); return 1; }
-static int writeaddresses(SCNetworkProtocolRef p,int present,CFArrayRef a) {
- if(!p) return 0; CFDictionaryRef old=SCNetworkProtocolGetConfiguration(p);
+static int writeaddresses(SCNetworkProtocolRef p,CFDictionaryRef old,int present,CFArrayRef a) {
+ if(!p) return 0;
  CFMutableDictionaryRef d=old ? CFDictionaryCreateMutableCopy(NULL,0,old) : CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
  if(!d) return 0;
  if(present) CFDictionarySetValue(d,kSCPropNetDNSServerAddresses,a); else CFDictionaryRemoveValue(d,kSCPropNetDNSServerAddresses);
@@ -115,6 +135,7 @@ func (systemDNSPreferences) Transaction(fn func(dnsSnapshot) (dnsSnapshot, error
 	}
 	before := dnsSnapshot{}
 	protocols := map[dnsServiceID]C.SCNetworkProtocolRef{}
+	configs := map[dnsServiceID]C.CFDictionaryRef{}
 	defer func() {
 		for _, p := range protocols {
 			if p != 0 {
@@ -135,18 +156,19 @@ func (systemDNSPreferences) Transaction(fn func(dnsSnapshot) (dnsSnapshot, error
 		if p == 0 {
 			return errors.New("DNS protocol missing or unreadable for eligible service")
 		}
+		config := C.getconfig(p)
+		if config != 0 && C.scoped(config) != 0 {
+			C.CFRelease(C.CFTypeRef(p))
+			continue
+		}
 		if C.protocolenabled(p) == 0 {
 			C.CFRelease(C.CFTypeRef(p))
 			return errors.New("DNS protocol disabled for eligible service")
 		}
-		// The API reports both absent configuration and errors as NULL; fail closed.
-		if C.hasconfig(p) == 0 {
+		// A NULL getter is ambiguous. Accept only a separately verified empty raw DNS dictionary.
+		if config == 0 && C.rawemptyservice(c, ci) == 0 {
 			C.CFRelease(C.CFTypeRef(p))
 			return errors.New("DNS protocol configuration absent or unreadable")
-		}
-		if C.scoped(p) != 0 {
-			C.CFRelease(C.CFTypeRef(p))
-			continue
 		}
 		id := dnsServiceID{Location: loc, Service: take(C.serviceid(c, ci))}
 		if id.Service == "" {
@@ -162,8 +184,9 @@ func (systemDNSPreferences) Transaction(fn func(dnsSnapshot) (dnsSnapshot, error
 			return errors.New("duplicate service ID")
 		}
 		protocols[id] = p
+		configs[id] = config
 		var a C.CFArrayRef
-		present := C.addresses(p, &a)
+		present := C.addresses(config, &a)
 		if present < 0 {
 			return errors.New("invalid DNS server addresses")
 		}
@@ -213,7 +236,7 @@ func (systemDNSPreferences) Transaction(fn func(dnsSnapshot) (dnsSnapshot, error
 		if v.Present {
 			present = 1
 		}
-		okWrite := C.writeaddresses(protocols[id], present, C.CFArrayRef(a))
+		okWrite := C.writeaddresses(protocols[id], configs[id], present, C.CFArrayRef(a))
 		C.CFRelease(C.CFTypeRef(a))
 		if okWrite == 0 {
 			return scError("set DNS addresses")
@@ -241,3 +264,5 @@ func finishDNSPreferences(changed bool, commit, apply func() error) error {
 	}
 	return apply()
 }
+
+func testRawEmptyDNS(fixture int) bool { return C.fixtureempty(C.int(fixture)) != 0 }

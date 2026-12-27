@@ -32,3 +32,22 @@ func TestDNSApplyRetriesWithoutChanges(t *testing.T) {
 		t.Fatalf("err=%v commits=%d applies=%d", err, commits, applies)
 	}
 }
+
+func TestNullDNSConfigurationRequiresEmptyRawDictionary(t *testing.T) {
+	for _, tc := range []struct {
+		fixture int
+		want    bool
+	}{
+		{0, true},  // present, empty DNS dictionary
+		{1, false}, // DNS contains an entry
+		{2, false}, // DNS absent
+		{3, false}, // service absent
+		{4, false}, // malformed DNS
+		{5, false}, // malformed service
+		{6, false}, // malformed root
+	} {
+		if got := testRawEmptyDNS(tc.fixture); got != tc.want {
+			t.Errorf("fixture %d: got %v, want %v", tc.fixture, got, tc.want)
+		}
+	}
+}
