@@ -348,3 +348,28 @@ func TestStopRequiresDurableFenceBeforeChangingDNS(t *testing.T) {
 		t.Fatalf("stop did not converge on retry: %v, %v, %#v", err, l.running, f.values)
 	}
 }
+
+func TestFailedRestartRestoresAlreadyJournaledDNS(t *testing.T) {
+	a, b := dnsServiceID{"loc", "a"}, dnsServiceID{"loc", "b"}
+	original := dnsAddresses{Present: true, Servers: []string{"192.0.2.1"}}
+	f := &failAfterCommitDNS{fakeDNS: fakeDNS{values: dnsSnapshot{a: original, b: {}}}}
+	d := controller{dir: t.TempDir(), boot: func() (string, error) { return "boot", nil }}
+	d.dns = &dnsOwner{dir: d.dir, prefs: f}
+	l := &fakeLaunch{}
+	ctx := context.Background()
+	if err := d.command(ctx, "start", l); err != nil {
+		t.Fatal(err)
+	}
+	f.values[a] = original
+	f.failNext = true
+	if err := d.command(ctx, "restart", l); err == nil {
+		t.Fatal("restart accepted a failed transaction")
+	}
+	if !reflect.DeepEqual(f.values[a], original) || !localDNS(f.values[b]) {
+		t.Fatalf("failed restart changed the preattempt settings: %#v", f.values)
+	}
+	f.values[a] = f.values[b]
+	if err := d.command(ctx, "stop", l); err != nil || !reflect.DeepEqual(f.values[a], original) || f.values[b].Present {
+		t.Fatalf("stop did not recover both journaled entries: %v, %#v", err, f.values)
+	}
+}

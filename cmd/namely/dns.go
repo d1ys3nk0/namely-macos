@@ -115,7 +115,7 @@ func cloneDNS(s dnsSnapshot) dnsSnapshot {
 func (o dnsOwner) acquire() error { return o.acquireAndActivate(nil) }
 
 // An explicit start commits ownership only after the reconciliation intent is
-// persisted. Rollback only entries added by this attempt, keeping prior ownership.
+// persisted. Roll back changed settings while keeping prior journal entries.
 func (o dnsOwner) acquireAndActivate(activate func() error) error {
 	return (controller{dir: o.dir}).locked("dns.lock", func() error {
 		j, err := o.journal()
@@ -123,6 +123,7 @@ func (o dnsOwner) acquireAndActivate(activate func() error) error {
 			return err
 		}
 		prior := len(j.Entries)
+		var reacquired map[dnsServiceID]bool
 		err = o.prefs.Transaction(func(current dnsSnapshot) (dnsSnapshot, error) {
 			known := map[dnsServiceID]dnsAddresses{}
 			for _, e := range j.Entries {
@@ -130,11 +131,15 @@ func (o dnsOwner) acquireAndActivate(activate func() error) error {
 			}
 			next := cloneDNS(current)
 			changed := false
+			reacquiring := map[dnsServiceID]bool{}
 			for id, v := range current {
 				before, owned := known[id]
 				if owned {
-					if !localDNS(v) && !reflect.DeepEqual(v, before) {
-						return nil, fmt.Errorf("DNS for %v changed by another owner", id)
+					if !localDNS(v) {
+						if !reflect.DeepEqual(v, before) {
+							return nil, fmt.Errorf("DNS for %v changed by another owner", id)
+						}
+						reacquiring[id] = true
 					}
 				} else {
 					if loopback(v) {
@@ -155,6 +160,7 @@ func (o dnsOwner) acquireAndActivate(activate func() error) error {
 			} else if err := syncDNSDir(o.dir); err != nil {
 				return nil, err
 			}
+			reacquired = reacquiring
 			return next, nil
 		})
 		if activate == nil {
@@ -164,7 +170,7 @@ func (o dnsOwner) acquireAndActivate(activate func() error) error {
 			err = activate()
 		}
 		if err != nil {
-			if rollbackErr := o.restoreEntries(prior); rollbackErr != nil {
+			if rollbackErr := o.restoreEntries(prior, reacquired); rollbackErr != nil {
 				return errors.Join(err, fmt.Errorf("DNS rollback incomplete: %w", rollbackErr))
 			}
 		}
@@ -173,29 +179,41 @@ func (o dnsOwner) acquireAndActivate(activate func() error) error {
 }
 func (o dnsOwner) restore() error {
 	return (controller{dir: o.dir}).locked("dns.lock", func() error {
-		return o.restoreEntries(0)
+		return o.restoreEntries(0, nil)
 	})
 }
 
-// restoreEntries runs under dns.lock and preserves the first keep journal entries.
-func (o dnsOwner) restoreEntries(keep int) error {
+// restoreEntries runs under dns.lock. It retains the first keep journal entries
+// and restores their settings only if this attempt reacquired them.
+func (o dnsOwner) restoreEntries(keep int, reacquired map[dnsServiceID]bool) error {
 	j, err := o.journal()
 	if err != nil {
 		return err
 	}
-	if len(j.Entries) <= keep {
+	if len(j.Entries) < keep {
+		return errors.New("prior DNS journal entries missing")
+	}
+	if len(j.Entries) == keep && len(reacquired) == 0 {
 		return syncDNSDir(o.dir)
 	}
 	pending := dnsJournal{Entries: append([]dnsEntry(nil), j.Entries[:keep]...)}
+	incomplete := false
 	err = o.prefs.Transaction(func(current dnsSnapshot) (dnsSnapshot, error) {
 		next := cloneDNS(current)
-		for _, e := range j.Entries[keep:] {
+		for i, e := range j.Entries {
+			retain := i < keep
+			if retain && !reacquired[e.ID] {
+				continue
+			}
 			v, ok := current[e.ID]
 			switch {
 			case ok && localDNS(v):
 				next[e.ID] = e.Before
 			case !ok || !reflect.DeepEqual(v, e.Before):
-				pending.Entries = append(pending.Entries, e)
+				incomplete = true
+				if !retain {
+					pending.Entries = append(pending.Entries, e)
+				}
 			}
 		}
 		return next, nil
@@ -214,7 +232,7 @@ func (o dnsOwner) restoreEntries(keep int) error {
 	if err != nil {
 		return fmt.Errorf("persist DNS restoration progress: %w", err)
 	}
-	if len(pending.Entries) > keep {
+	if incomplete {
 		return errors.New("DNS restoration incomplete: service missing or changed by another owner")
 	}
 	return nil
