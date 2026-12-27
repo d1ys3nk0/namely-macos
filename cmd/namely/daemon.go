@@ -25,11 +25,13 @@ type daemonState struct {
 	BootEnabled   bool   `json:"bootEnabled"`
 	BootSessionID string `json:"bootSessionID"`
 	RuntimeWanted bool   `json:"runtimeWanted"`
+	AutoDNS       bool   `json:"autoDNS"`
 }
 type controller struct {
 	dir     string
 	boot    func() (string, error)
 	syncDir func(string) error
+	dns     *dnsOwner
 }
 
 func bootSession() (string, error) {
@@ -62,6 +64,22 @@ func (d controller) locked(name string, fn func() error) error {
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return fn()
 }
+func (d controller) tryCommandLock(fn func() error) error {
+	f, err := os.OpenFile(filepath.Join(d.dir, "command.lock"), os.O_CREATE|os.O_RDONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
+}
 func (d controller) update(change func(*daemonState)) error { return d.transact(change, false) }
 func (d controller) syncStateDir() error {
 	if d.syncDir != nil {
@@ -87,6 +105,7 @@ func (d controller) transact(change func(*daemonState), readOnly bool) error {
 				BootEnabled   *bool   `json:"bootEnabled"`
 				BootSessionID *string `json:"bootSessionID"`
 				RuntimeWanted *bool   `json:"runtimeWanted"`
+				AutoDNS       *bool   `json:"autoDNS"`
 			}
 			if err = json.Unmarshal(data, &raw); err != nil {
 				return fmt.Errorf("invalid daemon state: %w", err)
@@ -94,7 +113,10 @@ func (d controller) transact(change func(*daemonState), readOnly bool) error {
 			if raw.BootEnabled == nil || raw.BootSessionID == nil || *raw.BootSessionID == "" || raw.RuntimeWanted == nil {
 				return errors.New("invalid daemon state: missing required fields")
 			}
-			s = daemonState{*raw.BootEnabled, *raw.BootSessionID, *raw.RuntimeWanted}
+			s = daemonState{BootEnabled: *raw.BootEnabled, BootSessionID: *raw.BootSessionID, RuntimeWanted: *raw.RuntimeWanted}
+			if raw.AutoDNS != nil {
+				s.AutoDNS = *raw.AutoDNS
+			}
 		} else if !os.IsNotExist(err) {
 			return err
 		}
@@ -102,6 +124,7 @@ func (d controller) transact(change func(*daemonState), readOnly bool) error {
 		existed := err == nil
 		if s.BootSessionID != boot {
 			s.RuntimeWanted = s.BootEnabled
+			s.AutoDNS = s.BootEnabled
 			s.BootSessionID = boot
 		}
 		if change != nil {
@@ -169,7 +192,12 @@ func (d controller) command(ctx context.Context, name string, l launchBoundary) 
 			return d.update(func(s *daemonState) { s.BootEnabled = false })
 		case "start", "restart", "stop":
 			want := name != "stop"
-			if err := d.update(func(s *daemonState) { s.RuntimeWanted = want }); err != nil {
+			if !want && d.dns != nil {
+				if err := d.dns.restore(); err != nil {
+					return fmt.Errorf("restore DNS: %w", err)
+				}
+			}
+			if err := d.update(func(s *daemonState) { s.RuntimeWanted = want; s.AutoDNS = false }); err != nil {
 				return err
 			}
 			pid, err := l.runningPID()
@@ -232,6 +260,12 @@ func (d controller) command(ctx context.Context, name string, l launchBoundary) 
 					kicked = true
 				}
 				if pid != 0 && pid != oldPID && l.ready(pid) {
+					if d.dns != nil {
+						if err := d.dns.acquire(); err != nil {
+							return err
+						}
+						return d.update(func(s *daemonState) { s.AutoDNS = true })
+					}
 					return nil
 				}
 				select {
@@ -380,6 +414,12 @@ func runDaemon(ctx context.Context, d controller, out, errout io.Writer, interva
 		return 1
 	}
 	if !s.RuntimeWanted {
+		if d.dns != nil {
+			if err := d.dns.restore(); err != nil {
+				fmt.Fprintf(errout, "restore DNS: %v\n", err)
+				return 1
+			}
+		}
 		return 0
 	}
 	runCtx, cancel := context.WithCancel(ctx)
@@ -408,6 +448,24 @@ func runDaemon(ctx context.Context, d controller, out, errout io.Writer, interva
 				if !current.RuntimeWanted {
 					cancel()
 					return
+				}
+				if d.dns != nil && current.AutoDNS {
+					err = d.tryCommandLock(func() error {
+						state, err := d.state()
+						if err != nil {
+							return err
+						}
+						if !state.RuntimeWanted || !state.AutoDNS {
+							return nil
+						}
+						if !(systemLaunch{dir: d.dir}).ready(os.Getpid()) {
+							return nil
+						}
+						return d.dns.acquire()
+					})
+					if err != nil {
+						fmt.Fprintf(errout, "DNS reconciliation: %v\n", err)
+					}
 				}
 			}
 		}
@@ -438,6 +496,9 @@ func serveWithReadiness(ctx context.Context, d controller, out, errout io.Writer
 	return serve(ctx, readyWriter{out, r, errout})
 }
 func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
+	if d.dns == nil && d.dir == daemonDir {
+		d.dns = &dnsOwner{dir: d.dir, prefs: newSystemDNSPreferences()}
+	}
 	return runDaemon(ctx, d, out, errout, time.Second, func(ctx context.Context) int {
 		return serveWithReadiness(ctx, d, out, errout, func(ctx context.Context, w io.Writer) int {
 			return cli.Run(ctx, []string{"serve", "-config", filepath.Join(d.dir, "config.yml"), "-listen", "127.0.0.1:53"}, w, errout, version)
@@ -454,6 +515,7 @@ func daemonControl(ctx context.Context, args []string, out, errout io.Writer) in
 		return 1
 	}
 	d := controller{dir: daemonDir, boot: bootSession}
+	d.dns = &dnsOwner{dir: d.dir, prefs: newSystemDNSPreferences()}
 	l := systemLaunch{dir: daemonDir}
 	if args[0] == "status" {
 		s, err := d.state()
