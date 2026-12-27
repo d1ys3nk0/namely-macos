@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key><string>org.namely.daemon</string>
-    <key>ProgramArguments</key><array><string>/usr/local/libexec/namely</string><string>_daemon</string></array>
+    <key>ProgramArguments</key><array><string>/Library/Namely/namely</string><string>_daemon</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
     <key>ThrottleInterval</key><integer>10</integer>

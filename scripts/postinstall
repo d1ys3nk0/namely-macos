@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+# A LaunchDaemon belongs to the live startup volume.
+if [ "$#" -lt 3 ] || [ "$3" != / ]; then
+    echo "Namely must be installed on the startup volume" >&2
+    exit 1
+fi
+umask 022
+assets=$(/usr/bin/dirname -- "$0")
+exec "$assets/namely" _install-package "$assets/namely" "$assets/org.namely.daemon.plist"

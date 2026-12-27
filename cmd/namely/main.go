@@ -17,6 +17,8 @@ func run(ctx context.Context, args []string, out, errout io.Writer) int {
 		switch args[0] {
 		case "start", "stop", "restart", "enable", "disable", "status":
 			return daemonControl(ctx, args, out, errout)
+		case "_install-package", "uninstall":
+			return packageCommand(ctx, args, errout)
 		case "_daemon":
 			if os.Geteuid() != 0 {
 				return 1
