@@ -29,6 +29,7 @@ type macPackage struct {
 	control               controller
 	job                   packageLaunch
 	uid, gid              int
+	removeFile            func(string) error
 }
 
 func newMacPackage(root string, job packageLaunch, control controller, uid, gid int) macPackage {
@@ -37,7 +38,7 @@ func newMacPackage(root string, job packageLaunch, control controller, uid, gid 
 		binary:  filepath.Join(root, "/Library/Namely/namely"),
 		plist:   filepath.Join(root, "/Library/LaunchDaemons/"+daemonLabel+".plist"),
 		marker:  filepath.Join(control.dir, "package.json"),
-		control: control, job: job, uid: uid, gid: gid,
+		control: control, job: job, uid: uid, gid: gid, removeFile: os.Remove,
 	}
 }
 
@@ -85,6 +86,7 @@ func (p macPackage) prepare() error {
 
 type packageRecord struct {
 	Binary, Plist string
+	Removing      bool `json:",omitempty"`
 }
 
 func (p macPackage) installed() (packageRecord, bool, error) {
@@ -207,10 +209,18 @@ func (p macPackage) install(ctx context.Context, binary, plist string) error {
 }
 
 func (p macPackage) installLocked(ctx context.Context, binary, plist string) (result error) {
-	old, upgrade, err := p.installed()
+	old, recorded, err := p.installed()
 	if err != nil {
 		return err
 	}
+	if old.Removing {
+		for _, path := range []string{p.binary, p.plist} {
+			if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("finish the interrupted Namely uninstall before installing: %s", path)
+			}
+		}
+	}
+	upgrade := recorded && !old.Removing
 	for path, digest := range map[string]string{p.binary: old.Binary, p.plist: old.Plist} {
 		if err := p.verifyFile(path, digest, !upgrade); err != nil {
 			return err
@@ -243,7 +253,15 @@ func (p macPackage) installLocked(ctx context.Context, binary, plist string) (re
 		if result != nil {
 			var rollback error
 			if candidateLoaded {
-				rollback = p.job.bootout()
+				if unloadErr := p.job.bootout(); unloadErr != nil {
+					loaded, inspectErr := p.job.loadedJob()
+					if inspectErr != nil || loaded {
+						// Keep the files and ownership record paired with the
+						// candidate while it may still be registered.
+						result = errors.Join(result, fmt.Errorf("package rollback incomplete; candidate may still be registered, prior files retained in .namely-backup-* directories: %w", errors.Join(unloadErr, inspectErr)))
+						return
+					}
+				}
 			}
 			for i := len(files) - 1; i >= 0; i-- {
 				rollback = errors.Join(rollback, files[i].revert())
@@ -297,7 +315,7 @@ func (p macPackage) installLocked(ctx context.Context, binary, plist string) (re
 	if err != nil {
 		return err
 	}
-	record, err := p.stage(p.marker, strings.NewReader(string(data)), 0600, upgrade)
+	record, err := p.stage(p.marker, strings.NewReader(string(data)), 0600, recorded)
 	if err != nil {
 		return err
 	}
@@ -366,9 +384,28 @@ func (p macPackage) uninstall() error {
 			}
 		}
 
-		for _, path := range []string{p.plist, filepath.Join(p.control.dir, "ready"), filepath.Join(p.control.dir, "state.json"), p.binary, p.marker} {
-			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
+		// Retain ownership through the final deletion, which removes the
+		// uninstall entry point. A later install recognizes a completed
+		// removal by this marker and the absence of both package files.
+		record.Removing = true
+		data, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		staged, err := p.stage(p.marker, strings.NewReader(string(data)), 0600, false)
+		if err != nil {
+			return err
+		}
+		defer staged.clean()
+		if err := os.Rename(staged.candidate, p.marker); err != nil {
+			return err
+		}
+		if err := p.control.syncStateDir(); err != nil {
+			return err
+		}
+		for _, path := range []string{p.plist, filepath.Join(p.control.dir, "ready"), filepath.Join(p.control.dir, "state.json"), p.binary} {
+			if err := p.removeFile(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("remove %s; retry uninstall: %w", path, err)
 			}
 		}
 		return nil

@@ -17,6 +17,7 @@ type fakePackageLaunch struct {
 	boot         func() error
 	ready        func() error
 	beforeUnload func()
+	unload       func() error
 }
 
 func (f *fakePackageLaunch) loadedJob() (bool, error) { return f.loaded, nil }
@@ -32,6 +33,11 @@ func (f *fakePackageLaunch) bootstrap(string) error {
 func (f *fakePackageLaunch) bootout() error {
 	if f.beforeUnload != nil {
 		f.beforeUnload()
+	}
+	if f.unload != nil {
+		if err := f.unload(); err != nil {
+			return err
+		}
 	}
 	f.loaded = false
 	return nil
@@ -263,5 +269,102 @@ func TestPackageUpgradeRestoresKnownGoodWhenReplacementFails(t *testing.T) {
 				t.Fatalf("state changed from %+v to %+v: %v", before, after, err)
 			}
 		})
+	}
+}
+
+func TestPackageRollbackChecksRegistrationAfterFailedBootout(t *testing.T) {
+	for _, stillLoaded := range []bool{false, true} {
+		name := "confirmed absent"
+		if stillLoaded {
+			name = "still loaded"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			service := &fakePackageLaunch{}
+			p := testMacPackage(t, root, service)
+			if err := p.install(ctx, writePackageFixture(t, root, "old", "old binary"), writePackageFixture(t, root, "old.plist", "old plist")); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.control.update(func(s *daemonState) { s.RuntimeWanted = true }); err != nil {
+				t.Fatal(err)
+			}
+			attempted := false
+			service.ready = func() error {
+				if attempted {
+					return nil
+				}
+				attempted = true
+				return errors.New("candidate did not become ready")
+			}
+			service.unload = func() error {
+				if !attempted {
+					return nil
+				}
+				service.loaded = stillLoaded
+				return errors.New("bootout returned an error")
+			}
+			if err := p.install(ctx, writePackageFixture(t, root, "new", "new binary"), writePackageFixture(t, root, "new.plist", "new plist")); err == nil {
+				t.Fatal("expected failed install")
+			}
+			if !service.loaded {
+				t.Fatal("no registered job after handling rollback")
+			}
+			want := "old"
+			if stillLoaded {
+				want = "new"
+				paths, err := filepath.Glob(filepath.Join(filepath.Dir(p.binary), ".namely-backup-*", "namely"))
+				if err != nil || len(paths) != 1 {
+					t.Fatalf("backup files: %v, %v", paths, err)
+				}
+				assertPackageFile(t, paths[0], "old binary", 0755)
+			}
+			assertPackageFile(t, p.binary, want+" binary", 0755)
+			assertPackageFile(t, p.plist, want+" plist", 0644)
+		})
+	}
+}
+
+func TestPackageRetriesLateUninstallAndReinstallsInactive(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	service := &fakePackageLaunch{}
+	p := testMacPackage(t, root, service)
+	p.control.dns = &dnsOwner{dir: p.control.dir, prefs: &fakeDNS{}}
+	bin := writePackageFixture(t, root, "package-binary", "binary")
+	plist := writePackageFixture(t, root, "package.plist", "plist")
+	if err := p.install(ctx, bin, plist); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("cannot remove CLI")
+	p.removeFile = func(path string) error {
+		if path == p.binary {
+			return injected
+		}
+		return os.Remove(path)
+	}
+	if err := p.uninstall(); !errors.Is(err, injected) {
+		t.Fatalf("unexpected uninstall result: %v", err)
+	}
+	assertPackageFile(t, p.binary, "binary", 0755)
+	if service.loaded {
+		t.Fatal("job still registered")
+	}
+	if err := p.install(ctx, bin, plist); err == nil {
+		t.Fatal("installation accepted an interrupted uninstall")
+	}
+	p.removeFile = os.Remove
+	if err := p.uninstall(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(p.binary); !os.IsNotExist(err) {
+		t.Fatalf("CLI remains: %v", err)
+	}
+	if err := p.install(ctx, bin, plist); err != nil {
+		t.Fatal(err)
+	}
+	s, err := p.control.state()
+	if err != nil || s.RuntimeWanted || s.BootEnabled || s.AutoDNS {
+		t.Fatalf("reinstall state: %+v %v", s, err)
 	}
 }
