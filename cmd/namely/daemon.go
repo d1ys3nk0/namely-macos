@@ -292,6 +292,18 @@ type readiness struct {
 }
 
 func newReadiness(dir string, pid int) (*readiness, error) {
+	paths, _ := filepath.Glob(filepath.Join(dir, ".ready-lock-*"))
+	for _, path := range paths {
+		f, e := os.Open(path)
+		if e != nil {
+			continue
+		}
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			os.Remove(path)
+			syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		}
+		f.Close()
+	}
 	f, err := os.CreateTemp(dir, ".ready-lock-")
 	if err != nil {
 		return nil, err
@@ -416,15 +428,20 @@ func runDaemon(ctx context.Context, d controller, out, errout io.Writer, interva
 	}
 	return code
 }
+func serveWithReadiness(ctx context.Context, d controller, out, errout io.Writer, serve func(context.Context, io.Writer) int) int {
+	r, err := newReadiness(d.dir, os.Getpid())
+	if err != nil {
+		fmt.Fprintf(errout, "readiness unavailable: %v; service continues unready\n", err)
+		return serve(ctx, out)
+	}
+	defer r.close()
+	return serve(ctx, readyWriter{out, r, errout})
+}
 func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
 	return runDaemon(ctx, d, out, errout, time.Second, func(ctx context.Context) int {
-		r, err := newReadiness(d.dir, os.Getpid())
-		if err != nil {
-			fmt.Fprintf(errout, "readiness lock: %v\n", err)
-			return 1
-		}
-		defer r.close()
-		return cli.Run(ctx, []string{"serve", "-config", filepath.Join(d.dir, "config.yml"), "-listen", "127.0.0.1:53"}, readyWriter{out, r, errout}, errout, version)
+		return serveWithReadiness(ctx, d, out, errout, func(ctx context.Context, w io.Writer) int {
+			return cli.Run(ctx, []string{"serve", "-config", filepath.Join(d.dir, "config.yml"), "-listen", "127.0.0.1:53"}, w, errout, version)
+		})
 	})
 }
 func daemonControl(ctx context.Context, args []string, out, errout io.Writer) int {

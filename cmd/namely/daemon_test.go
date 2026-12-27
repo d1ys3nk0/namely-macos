@@ -388,3 +388,40 @@ func TestStatusReadsExistingStateWhenStorageIsReadOnly(t *testing.T) {
 		t.Fatalf("read-only status failed: %v", err)
 	}
 }
+
+func TestReadinessCreationFailureStillStartsService(t *testing.T) {
+	dir := t.TempDir()
+	d := controller{dir: dir, boot: func() (string, error) { return "one", nil }}
+	if err := d.update(func(s *daemonState) { s.RuntimeWanted = true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	var errs bytes.Buffer
+	called := false
+	code := serveWithReadiness(context.Background(), d, io.Discard, &errs, func(context.Context, io.Writer) int { called = true; return 1 })
+	if !called || code != 1 || !strings.Contains(errs.String(), "readiness") {
+		t.Fatalf("service not started or failure hidden: %t %d %q", called, code, errs.String())
+	}
+}
+func TestStaleReadinessLocksAreReclaimed(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 8; i++ {
+		r, err := newReadiness(dir, 42)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.file.Close()
+	}
+	r, err := newReadiness(dir, 43)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	files, err := filepath.Glob(filepath.Join(dir, ".ready-lock-*"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("stale locks: %v %v", files, err)
+	}
+}
