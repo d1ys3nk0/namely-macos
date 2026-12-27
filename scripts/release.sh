@@ -6,6 +6,7 @@ if [ "$#" -ne 2 ] || [ "$1" != check ]; then
     exit 2
 fi
 version=$2
+[ -z "$(git status --porcelain --untracked-files=normal)" ] || { echo "dirty checkout" >&2; exit 1; }
 if ! printf '%s\n' "$version" | LC_ALL=C grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
     echo 'invalid version' >&2; exit 1
 fi
