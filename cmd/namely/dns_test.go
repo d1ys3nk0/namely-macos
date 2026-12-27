@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -113,5 +116,93 @@ func TestDisabledBootRestoresDNS(t *testing.T) {
 	}
 	if !reflect.DeepEqual(f.values[id].Servers, []string{"192.0.2.1"}) {
 		t.Fatal("boot did not restore DNS")
+	}
+}
+
+type unreadyLaunch struct{ fakeLaunch }
+
+func (l *unreadyLaunch) ready(int) bool { return false }
+func TestFailedStartCannotScheduleLateDNSSwitch(t *testing.T) {
+	id := dnsServiceID{"loc", "service"}
+	f := &fakeDNS{values: dnsSnapshot{id: {Present: true, Servers: []string{"192.0.2.1"}}}}
+	dir := t.TempDir()
+	o := dnsOwner{dir: dir, prefs: f}
+	d := controller{dir: dir, boot: func() (string, error) { return "boot", nil }, dns: &o}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := d.command(ctx, "start", &unreadyLaunch{}); err == nil {
+		t.Fatal("unready start succeeded")
+	}
+	state, err := d.state()
+	if err != nil || state.AutoDNS {
+		t.Fatalf("late switch enabled: %+v %v", state, err)
+	}
+	if !reflect.DeepEqual(f.values[id].Servers, []string{"192.0.2.1"}) {
+		t.Fatal("failed start changed DNS")
+	}
+}
+func TestStopLeavesDaemonRunningWhenDNSChanged(t *testing.T) {
+	id := dnsServiceID{"loc", "service"}
+	f := &fakeDNS{values: dnsSnapshot{id: {Present: true, Servers: []string{"192.0.2.1"}}}}
+	dir := t.TempDir()
+	o := dnsOwner{dir: dir, prefs: f}
+	d := controller{dir: dir, boot: func() (string, error) { return "boot", nil }, dns: &o}
+	l := &fakeLaunch{}
+	if err := d.command(context.Background(), "start", l); err != nil {
+		t.Fatal(err)
+	}
+	f.values[id] = dnsAddresses{Present: true, Servers: []string{"198.51.100.1"}}
+	if err := d.command(context.Background(), "stop", l); err == nil {
+		t.Fatal("incomplete restore accepted")
+	}
+	if !l.running {
+		t.Fatal("daemon stopped before restore")
+	}
+}
+
+type splitDNS struct {
+	stored, applied dnsSnapshot
+	failApply       bool
+}
+
+func (f *splitDNS) Transaction(fn func(dnsSnapshot) (dnsSnapshot, error)) error {
+	next, err := fn(cloneDNS(f.stored))
+	if err != nil {
+		return err
+	}
+	f.stored = cloneDNS(next)
+	if f.failApply {
+		return errors.New("synthetic apply failure")
+	}
+	f.applied = cloneDNS(f.stored)
+	return nil
+}
+func TestRestoreRetainsJournalUntilApplySucceeds(t *testing.T) {
+	id := dnsServiceID{"loc", "service"}
+	before := dnsSnapshot{id: {Present: true, Servers: []string{"192.0.2.1"}}}
+	f := &splitDNS{stored: cloneDNS(before), applied: cloneDNS(before)}
+	o := dnsOwner{dir: t.TempDir(), prefs: f}
+	if err := o.acquire(); err != nil {
+		t.Fatal(err)
+	}
+	f.failApply = true
+	if err := o.restore(); err == nil {
+		t.Fatal("apply failure was hidden")
+	}
+	if _, err := os.Stat(filepath.Join(o.dir, "dns-journal.json")); err != nil {
+		t.Fatalf("journal lost after apply failure: %v", err)
+	}
+	if !localDNS(f.applied[id]) {
+		t.Fatal("fixture did not preserve old applied state")
+	}
+	f.failApply = false
+	if err := o.restore(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.applied, before) {
+		t.Fatalf("retry did not apply restoration: %#v", f.applied)
+	}
+	if _, err := os.Stat(filepath.Join(o.dir, "dns-journal.json")); !os.IsNotExist(err) {
+		t.Fatalf("journal retained after successful apply: %v", err)
 	}
 }
