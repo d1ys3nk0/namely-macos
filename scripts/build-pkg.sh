@@ -38,10 +38,8 @@ trap 'exit 1' HUP INT TERM
 mkdir "$stage/scripts" "$stage/source"
 git archive "$revision" | tar -xf - -C "$stage/source"
 cd "$stage/source"
-# The pinned unpublished Core object predates its MIT-only public root. The
-# release must revisit this source when the Core dependency is repinned.
-: "${NAMELY_CORE_REPO:?set NAMELY_CORE_REPO to the verified Core Git checkout}"
-git -C "$NAMELY_CORE_REPO" show ef051b0f7309bbb2a068fa3652684acb12281552:LICENSE > "$stage/scripts/CORE-LICENSE"
+core_dir=$(go list -m -f '{{.Dir}}' github.com/d1ys3nk0/namely-core)
+cp "$core_dir/LICENSE" "$stage/scripts/CORE-LICENSE"
 cp LICENSE "$stage/scripts/LICENSE"
 printf '%s\n' "$revision" > "$stage/scripts/REVISION"
 : > "$stage/scripts/DEPENDENCY-LICENSES"
