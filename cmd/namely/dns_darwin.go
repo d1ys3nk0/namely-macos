@@ -37,6 +37,8 @@ static char *bsd(dnsctx *c,int i) { SCNetworkInterfaceRef x=SCNetworkServiceGetI
 static int enabled(dnsctx *c,int i) { return SCNetworkServiceGetEnabled(svc(c,i)); }
 static int underlying(dnsctx *c,int i) { SCNetworkInterfaceRef x=SCNetworkServiceGetInterface(svc(c,i)); return !x || SCNetworkInterfaceGetInterface(x)!=NULL; }
 static SCNetworkProtocolRef protocol(dnsctx *c,int i) { return SCNetworkServiceCopyProtocol(svc(c,i),kSCNetworkProtocolTypeDNS); }
+static int hasconfig(SCNetworkProtocolRef p) { return SCNetworkProtocolGetConfiguration(p) != NULL; }
+static int protocolenabled(SCNetworkProtocolRef p) { return SCNetworkProtocolGetEnabled(p); }
 static int scoped(SCNetworkProtocolRef p) {
  if (!p) return 0; CFDictionaryRef d=SCNetworkProtocolGetConfiguration(p); if(!d) return 0;
  return CFDictionaryContainsKey(d,kSCPropNetDNSSupplementalMatchDomains) || CFDictionaryContainsKey(d,kSCPropNetDNSSupplementalMatchOrders) || CFDictionaryContainsKey(d,kSCPropInterfaceName) || CFDictionaryContainsKey(d,CFSTR("Scoped"));
@@ -124,10 +126,26 @@ func (systemDNSPreferences) Transaction(fn func(dnsSnapshot) (dnsSnapshot, error
 		ci := C.int(i)
 		k, b := take(C.kind(c, ci)), take(C.bsd(c, ci))
 		p := C.protocol(c, ci)
-		if !eligibleDNSService(k, b, C.enabled(c, ci) != 0, C.underlying(c, ci) != 0, C.scoped(p) != 0) {
+		if !eligibleDNSService(k, b, C.enabled(c, ci) != 0, C.underlying(c, ci) != 0, false) {
 			if p != 0 {
 				C.CFRelease(C.CFTypeRef(p))
 			}
+			continue
+		}
+		if p == 0 {
+			return errors.New("DNS protocol missing or unreadable for eligible service")
+		}
+		if C.protocolenabled(p) == 0 {
+			C.CFRelease(C.CFTypeRef(p))
+			return errors.New("DNS protocol disabled for eligible service")
+		}
+		// The API reports both absent configuration and errors as NULL; fail closed.
+		if C.hasconfig(p) == 0 {
+			C.CFRelease(C.CFTypeRef(p))
+			return errors.New("DNS protocol configuration absent or unreadable")
+		}
+		if C.scoped(p) != 0 {
+			C.CFRelease(C.CFTypeRef(p))
 			continue
 		}
 		id := dnsServiceID{Location: loc, Service: take(C.serviceid(c, ci))}
@@ -202,13 +220,24 @@ func (systemDNSPreferences) Transaction(fn func(dnsSnapshot) (dnsSnapshot, error
 		}
 		changed = true
 	}
-	if changed {
+	return finishDNSPreferences(changed, func() error {
 		if C.commit(c) == 0 {
 			return scError("commit DNS preferences")
 		}
+		return nil
+	}, func() error {
 		if C.apply(c) == 0 {
 			return scError("apply DNS preferences")
 		}
+		return nil
+	})
+}
+
+func finishDNSPreferences(changed bool, commit, apply func() error) error {
+	if changed {
+		if err := commit(); err != nil {
+			return err
+		}
 	}
-	return nil
+	return apply()
 }

@@ -24,3 +24,11 @@ func TestDNSServiceEligibility(t *testing.T) {
 		})
 	}
 }
+
+func TestDNSApplyRetriesWithoutChanges(t *testing.T) {
+	commits, applies := 0, 0
+	err := finishDNSPreferences(false, func() error { commits++; return nil }, func() error { applies++; return nil })
+	if err != nil || commits != 0 || applies != 1 {
+		t.Fatalf("err=%v commits=%d applies=%d", err, commits, applies)
+	}
+}
