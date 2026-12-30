@@ -6,7 +6,7 @@ Build with Go 1.27.5 and run `go build -o namely ./cmd/namely`. `namely version`
 
 ## Core dependency
 
-Core is pinned to the published main commit `fe1109694fccf5c0aaf75106bb76dfe35d94224c` through Go module version `v0.1.0-rc.1.0.20261230164106-fe1109694fcc`. Go verifies the module checksums. Run `GOWORK=off go build ./...` and `GOWORK=off go test -race ./...` to check the standalone build and tests.
+Core is pinned to the published main commit `9302b39d250c0bae93851d94d7816ef84981cb39` through Go module version `v0.1.0-rc.1.0.20261230170732-9302b39d250c`. Go verifies the module checksums. Run `GOWORK=off go build ./...` and `GOWORK=off go test -race ./...` to check the standalone build and tests.
 
 ## Build, upgrade and remove the macOS package
 
