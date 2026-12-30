@@ -249,6 +249,8 @@ func installedStatsStatus(ctx context.Context, p analyticsPaths, l launchBoundar
 			held, _ := coreStatus["writer_lock_held"].(bool)
 			healthy = held && (coreStatus["state"] == "active" || coreStatus["state"] == "degraded")
 		} else if !*asJSON {
+			// Core reports an offline active or degraded sample as stale.
+			// Keep the health decision and displayed report on one snapshot.
 			firstLine, _, _ := strings.Cut(coreOutput.String(), "\n")
 			healthy = firstLine == "writer active" || firstLine == "writer degraded"
 			if _, err := coreOutput.WriteTo(out); err != nil {

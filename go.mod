@@ -2,7 +2,7 @@ module github.com/d1ys3nk0/namely-macos
 
 go 1.27.5
 
-require github.com/d1ys3nk0/namely-core v0.1.0-rc.1.0.20261230162212-4dfa90e7b143
+require github.com/d1ys3nk0/namely-core v0.1.0-rc.1.0.20261230164106-fe1109694fcc
 
 require (
 	codeberg.org/miekg/dns v0.6.158 // indirect

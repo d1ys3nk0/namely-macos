@@ -240,29 +240,59 @@ func TestInstalledAnalyticsStorageFailureLeavesDNSReady(t *testing.T) {
 	}
 }
 
-func TestInstalledAnalyticsStatusReportsStoppedWriterWithReadableHistory(t *testing.T) {
+func TestInstalledAnalyticsStatusReportsOfflineDegradedWriterAndRecovery(t *testing.T) {
 	d := controller{dir: privateAnalyticsFixtureDir(t)}
 	seedPackageAnalytics(t, d)
+	// Model a writer that crashed after reporting degraded health. Keep the
+	// store and its recorded query intact and leave the writer lock unheld.
+	healthPath := filepath.Join((analyticsPaths{d.dir}).store(), "health.json")
+	data, err := os.ReadFile(healthPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var health map[string]json.RawMessage
+	if err := json.Unmarshal(data, &health); err != nil {
+		t.Fatal(err)
+	}
+	health["state"] = json.RawMessage(`"degraded"`)
+	data, err = json.Marshal(health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(healthPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
 	marker, err := newReadiness(d.dir, os.Getpid())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer marker.close()
+	t.Cleanup(marker.close)
 	enabled := true
 	marker.analytics = &enabled
 	if err := marker.mark(); err != nil {
 		t.Fatal(err)
 	}
 	l := &analyticsLaunch{launchBoundary: &fakeLaunch{}, pidOverride: os.Getpid()}
-	for _, flags := range [][]string{{"status"}, {"status", "--json"}} {
-		var out, errs bytes.Buffer
-		code := installedStats(context.Background(), d, l, flags, &out, &errs)
-		if code == 0 || !strings.Contains(errs.String(), "analytics writer unavailable") {
-			t.Fatalf("stopped writer was hidden from %v: %d %s %s", flags, code, &out, &errs)
+	check := func(available bool) {
+		t.Helper()
+		for _, flags := range [][]string{{"status", "--json"}, {"status"}} {
+			var out, errs bytes.Buffer
+			code := installedStats(context.Background(), d, l, flags, &out, &errs)
+			if available && (code != 0 || errs.Len() != 0) ||
+				!available && (code == 0 || !strings.Contains(errs.String(), "analytics writer unavailable")) {
+				t.Errorf("writer available=%t, stats %v: %d %s %s", available, flags, code, &out, &errs)
+			}
+			if len(flags) == 2 && !strings.Contains(out.String(), `"committed_clients":1`) {
+				t.Errorf("previous coverage omitted from status: %s", &out)
+			}
 		}
-		if flags[len(flags)-1] == "--json" && !strings.Contains(out.String(), `"committed_clients":1`) {
-			t.Fatalf("previous coverage omitted from status: %s", &out)
-		}
+	}
+	check(false)
+	marker.close()
+	_, stop := startAnalyticsFixture(t, d)
+	check(true)
+	if result := stop(); result.code != 0 || result.diagnostics != "" {
+		t.Fatalf("stop recovered writer: %+v", result)
 	}
 }
 

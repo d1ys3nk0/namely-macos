@@ -6,7 +6,7 @@ Build with Go 1.27.5 and run `go build -o namely ./cmd/namely`. `namely version`
 
 ## Core dependency
 
-Core is pinned to the published main commit `4dfa90e7b1437a82f16e83975eb44baf0839172b` through Go module version `v0.1.0-rc.1.0.20261230162212-4dfa90e7b143`. Go verifies the module checksums. Run `GOWORK=off go build ./...` and `GOWORK=off go test -race ./...` to check the standalone build and tests.
+Core is pinned to the published main commit `fe1109694fccf5c0aaf75106bb76dfe35d94224c` through Go module version `v0.1.0-rc.1.0.20261230164106-fe1109694fcc`. Go verifies the module checksums. Run `GOWORK=off go build ./...` and `GOWORK=off go test -race ./...` to check the standalone build and tests.
 
 ## Build, upgrade and remove the macOS package
 
@@ -46,7 +46,7 @@ For the first release there is no earlier Namely package to restore. To recover,
 
 Collection is off by default. Use `sudo /Library/Namely/namely stats enable` or `stats disable` with the same root invocation to save the next daemon start's setting. To apply a change while Namely is running, run `sudo /Library/Namely/namely restart` when ready. Analytics controls leave current runtime and boot intent alone. A daemon retry after a crash also reads the saved setting.
 
-Use `sudo /Library/Namely/namely stats status` to inspect the saved setting, the choice applied at startup and whether a change is pending. JSON output adds `desired_enabled`, `effective_enabled` and `pending`. Unknown values are null, for example while a process is starting or when an older binary is running without an analytics readiness record. Writer health is reported separately. If an enabled writer is unavailable or stale, inspect `/var/log/namely.log`. Analytics failures leave DNS serving.
+Use `sudo /Library/Namely/namely stats status` to inspect the saved setting, the choice applied at startup and whether a change is pending. JSON output adds `desired_enabled`, `effective_enabled` and `pending`. Unknown values are null, for example while a process is starting or when an older binary is running without an analytics readiness record. Writer health is reported separately. The daemon starts serving DNS if analytics initialization fails or exceeds one second. If an enabled writer is unavailable or stale, inspect `/var/log/namely.log`, correct the storage problem and restart to resume collection.
 
 The same executable supports `stats`, `stats top`, `stats domain NAME`, `stats history` and `stats watch`. Run these commands as root to inspect installed history. With a portable foreground listener, use `serve --stats-dir DIR` and supply the same explicit `--stats-dir DIR` with each stats command. See the pinned Core README for report filters, time ranges and retention controls.
 

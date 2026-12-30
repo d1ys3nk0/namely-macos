@@ -1,7 +1,7 @@
 codeberg.org/miekg/dns v0.6.158 h1:gMsLvDJ/xpg0XQdZ5JvTXe9UGV+yDwi/wx9Ie01Nvu8=
 codeberg.org/miekg/dns v0.6.158/go.mod h1:GZQYwBsgLFxE+NImBtNZH/eph/CHD8oHuFVGOLHuaos=
-github.com/d1ys3nk0/namely-core v0.1.0-rc.1.0.20261230162212-4dfa90e7b143 h1:ioc7BCb4Is1BJIfhvXcoWg3nBZGUppdlKiBHIIB/kvg=
-github.com/d1ys3nk0/namely-core v0.1.0-rc.1.0.20261230162212-4dfa90e7b143/go.mod h1:5wdugRU9edpHYPaYew1vPG2+A7eZJjT1tPSHJJxWgqA=
+github.com/d1ys3nk0/namely-core v0.1.0-rc.1.0.20261230164106-fe1109694fcc h1:4GNp8x+sa9Rw/vHujHvN2usmDsB31oSn4Y4Bs3HAaSw=
+github.com/d1ys3nk0/namely-core v0.1.0-rc.1.0.20261230164106-fe1109694fcc/go.mod h1:5wdugRU9edpHYPaYew1vPG2+A7eZJjT1tPSHJJxWgqA=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=
