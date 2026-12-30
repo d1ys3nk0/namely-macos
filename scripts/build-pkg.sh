@@ -38,20 +38,7 @@ trap 'exit 1' HUP INT TERM
 mkdir "$stage/scripts" "$stage/source"
 git archive "$revision" | tar -xf - -C "$stage/source"
 cd "$stage/source"
-core_dir=$(go list -m -f '{{.Dir}}' github.com/d1ys3nk0/namely-core)
-cp "$core_dir/LICENSE" "$stage/scripts/CORE-LICENSE"
-cp LICENSE "$stage/scripts/LICENSE"
-printf '%s\n' "$revision" > "$stage/scripts/REVISION"
-: > "$stage/scripts/DEPENDENCY-LICENSES"
-for module in codeberg.org/miekg/dns golang.org/x/crypto golang.org/x/net golang.org/x/sys gopkg.in/yaml.v3; do
-    info=$(go list -m -f '{{.Path}} {{.Version}} {{.Dir}}' "$module")
-    dir=${info##* }
-    printf '\n===== %s =====\n' "${info% *}" >> "$stage/scripts/DEPENDENCY-LICENSES"
-    cat "$dir/LICENSE" >> "$stage/scripts/DEPENDENCY-LICENSES"
-    for notice in NOTICE PATENTS; do
-        if [ -f "$dir/$notice" ]; then printf "\n--- %s ---\n" "$notice" >> "$stage/scripts/DEPENDENCY-LICENSES"; cat "$dir/$notice" >> "$stage/scripts/DEPENDENCY-LICENSES"; fi
-    done
-done
+export GOWORK=off
 SDKROOT=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 export SDKROOT
 for arch in arm64 amd64; do
@@ -60,6 +47,36 @@ for arch in arm64 amd64; do
         -ldflags "-buildid= -X 'main.version=$version (revision $revision)'" \
         -o "$stage/namely-$arch" ./cmd/namely
 done
+
+core_dir=$(go list -m -f '{{.Dir}}' github.com/d1ys3nk0/namely-core)
+cp "$core_dir/LICENSE" "$stage/scripts/CORE-LICENSE"
+cp LICENSE "$stage/scripts/LICENSE"
+printf '%s\n' "$revision" > "$stage/scripts/REVISION"
+notices="$stage/scripts/DEPENDENCY-LICENSES"
+printf '\n===== Public Suffix List (MPL 2.0) =====\n' > "$notices"
+cat "$core_dir/LICENSES/public-suffix-list.txt" >> "$notices"
+for module in codeberg.org/miekg/dns golang.org/x/crypto golang.org/x/net golang.org/x/sys gopkg.in/yaml.v3 \
+    github.com/dustin/go-humanize github.com/google/uuid github.com/mattn/go-isatty github.com/ncruces/go-strftime \
+    github.com/remyoudompheng/bigfft modernc.org/libc modernc.org/mathutil modernc.org/memory modernc.org/sqlite; do
+    info=$(go list -m -f '{{.Path}} {{.Version}}' "$module")
+    dir=$(go list -m -f '{{.Dir}}' "$module")
+    printf '\n===== %s =====\n' "$info" >> "$notices"
+    cat "$dir/LICENSE" >> "$notices"
+    case "$module" in
+        codeberg.org/miekg/dns) set -- COPYRIGHT ;;
+        golang.org/x/*) set -- PATENTS ;;
+        gopkg.in/yaml.v3) set -- NOTICE ;;
+        modernc.org/libc) set -- LICENSE-3RD-PARTY.md ;;
+        modernc.org/memory) set -- LICENSE-GO LICENSE-MMAP-GO ;;
+        modernc.org/sqlite) set -- LICENSE-SQLITE LICENSE-3RD-PARTY.md ;;
+        *) set -- ;;
+    esac
+    for notice do
+        printf '\n--- %s ---\n' "$notice" >> "$notices"
+        cat "$dir/$notice" >> "$notices"
+    done
+done
+
 /usr/bin/lipo -create -output "$stage/scripts/namely" "$stage/namely-arm64" "$stage/namely-amd64"
 /usr/bin/lipo "$stage/scripts/namely" -verify_arch arm64 x86_64
 /usr/bin/install -m 0755 scripts/postinstall "$stage/scripts/postinstall"

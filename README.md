@@ -6,7 +6,7 @@ Build with Go 1.27.5 and run `go build -o namely ./cmd/namely`. `namely version`
 
 ## Core dependency
 
-Core v0.1.0-rc.1 is resolved from the public Go module proxy and verified using Go module checksums. Run `go test -race ./...` to test the project.
+Core is pinned to the published main commit `4dfa90e7b1437a82f16e83975eb44baf0839172b` through Go module version `v0.1.0-rc.1.0.20261230162212-4dfa90e7b143`. Go verifies the module checksums. Run `GOWORK=off go build ./...` and `GOWORK=off go test -race ./...` to check the standalone build and tests.
 
 ## Build, upgrade and remove the macOS package
 
@@ -16,7 +16,7 @@ On macOS with Xcode Command Line Tools, build an unsigned, unnotarized universal
 scripts/build-pkg.sh v0.1.0-rc.1 /tmp/namely-v0.1.0-rc.1.pkg
 ```
 
-The version and Git revision are embedded in both architecture slices, and the version is recorded in package metadata without its leading `v`. The builder writes a `.sha256` companion and bundles source and dependency licenses in the package scripts. Verify the checksum with `shasum -a 256 -c` from the artifact directory. The Core license comes from the released Go module. Expand a built package with `pkgutil --expand` to inspect its scripts, licenses and revision.
+The version and Git revision are embedded in both architecture slices, and the version is recorded in package metadata without its leading `v`. The builder writes a `.sha256` companion and bundles source and dependency notices in the package scripts, including the pinned Core license, SQLite dependency notices and Public Suffix List license. Verify the checksum with `shasum -a 256 -c` from the artifact directory. Expand a built package with `pkgutil --expand` to inspect its scripts, licenses and revision.
 
 This is an unsigned and unnotarized release candidate. Installation, launchd behavior, reboot recovery and coexistence with VPNs have not been accepted on a disposable Mac. Gatekeeper may prevent installation; do not treat this candidate as a stable release. Publication requires separate authorization. Before publication, a local release tag must name the exact candidate and `scripts/release.sh check v0.1.0-rc.1` must confirm that the tag does not already exist on origin; branch builds fail the gate. The check itself does not create a tag or publish artifacts.
 
@@ -41,3 +41,15 @@ Status reports desired and observed process states separately. Readiness means C
 The plist, launchctl behavior, pre-login startup, reboot combinations, crash recovery, privileges, port conflicts and readiness still require acceptance on an authorized disposable Mac. Offline simulations do not establish those platform behaviors.
 
 For the first release there is no earlier Namely package to restore. To recover, run `sudo /Library/Namely/namely stop` and confirm that prior DNS settings were restored, then run `sudo /Library/Namely/namely uninstall`. If restoration reports a conflict, resolve it and retry before removing recovery state. Test installation, operation, rollback and VPN coexistence only on an authorized disposable Mac after OS reinstallation.
+
+## DNS analytics
+
+Collection is off by default. Use `sudo /Library/Namely/namely stats enable` or `stats disable` with the same root invocation to save the next daemon start's setting. To apply a change while Namely is running, run `sudo /Library/Namely/namely restart` when ready. Analytics controls leave current runtime and boot intent alone. A daemon retry after a crash also reads the saved setting.
+
+Use `sudo /Library/Namely/namely stats status` to inspect the saved setting, the choice applied at startup and whether a change is pending. JSON output adds `desired_enabled`, `effective_enabled` and `pending`. Unknown values are null, for example while a process is starting or when an older binary is running without an analytics readiness record. Writer health is reported separately. If an enabled writer is unavailable or stale, inspect `/var/log/namely.log`. Analytics failures leave DNS serving.
+
+The same executable supports `stats`, `stats top`, `stats domain NAME`, `stats history` and `stats watch`. Run these commands as root to inspect installed history. With a portable foreground listener, use `serve --stats-dir DIR` and supply the same explicit `--stats-dir DIR` with each stats command. See the pinned Core README for report filters, time ranges and retention controls.
+
+The installed settings and SQLite history live under `/Library/Application Support/Namely/analytics` with root-only permissions. Query names are sensitive, including names in hourly and daily summaries. The store excludes client addresses, answer addresses and packets. Default retention is 24 hours for events, 30 days for hourly summaries and 365 days for daily summaries. Coverage and losses are visible in reports and status.
+
+Disable preserves existing history through its retention periods. Upgrades, package rollback and uninstall preserve settings and history. To discard retained data, run `sudo /Library/Namely/namely stats clear` before uninstalling. Clear removes events, summaries and counters while keeping the setting, and offers no forensic erasure guarantee. If uninstall already removed the program, the root operator can remove the `analytics` subdirectory while the daemon is stopped to remove the store and reset the opt-in. Keep the rest of the Namely state directory for DNS recovery and configuration.

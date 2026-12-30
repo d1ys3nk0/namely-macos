@@ -401,7 +401,7 @@ func TestReadinessCreationFailureStillStartsService(t *testing.T) {
 	defer os.Chmod(dir, 0700)
 	var errs bytes.Buffer
 	called := false
-	code := serveWithReadiness(context.Background(), d, io.Discard, &errs, func(context.Context, io.Writer) int { called = true; return 1 })
+	code := serveWithReadiness(context.Background(), d, io.Discard, &errs, nil, func(context.Context, io.Writer) int { called = true; return 1 })
 	if !called || code != 1 || !strings.Contains(errs.String(), "readiness") {
 		t.Fatalf("service not started or failure hidden: %t %d %q", called, code, errs.String())
 	}

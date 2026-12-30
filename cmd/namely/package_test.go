@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -112,6 +113,10 @@ func TestPackageFreshInstall(t *testing.T) {
 
 func testMacPackage(t *testing.T, root string, service packageLaunch) macPackage {
 	t.Helper()
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := newMacPackage(root, service, controller{boot: func() (string, error) { return "boot", nil }}, os.Geteuid(), os.Getegid())
 	for _, dir := range []string{filepath.Dir(p.control.dir), filepath.Dir(p.plist)} {
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -170,6 +175,8 @@ func TestPackageUninstallRestoresOwnedDNS(t *testing.T) {
 	if err := p.install(ctx, bin, plist); err != nil {
 		t.Fatal(err)
 	}
+	seedPackageAnalytics(t, p.control)
+	writePackageFixture(t, p.control.dir, "config.yml", "user config")
 	if err := p.control.command(ctx, "start", &fakeLaunch{}); err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +210,7 @@ func TestPackageUninstallRestoresOwnedDNS(t *testing.T) {
 	assertPackageFile(t, vpnRule, "nameserver 192.0.2.53", 0600)
 	assertPackageFile(t, vpnFile, "vpn", 0600)
 	assertPackageFile(t, extra, "keep", 0600)
+	assertPackageAnalyticsRetained(t, p.control)
 }
 
 func TestPackageUpgradeRestoresKnownGoodWhenReplacementFails(t *testing.T) {
@@ -224,6 +232,7 @@ func TestPackageUpgradeRestoresKnownGoodWhenReplacementFails(t *testing.T) {
 			if err := p.install(ctx, writePackageFixture(t, root, "old", "old binary"), writePackageFixture(t, root, "old.plist", "old plist")); err != nil {
 				t.Fatal(err)
 			}
+			seedPackageAnalytics(t, p.control)
 			config := writePackageFixture(t, p.control.dir, "config.yml", "keep")
 			if err := p.control.update(func(s *daemonState) {
 				s.BootEnabled, s.RuntimeWanted, s.AutoDNS = !tc.active, tc.active, tc.active
@@ -268,7 +277,35 @@ func TestPackageUpgradeRestoresKnownGoodWhenReplacementFails(t *testing.T) {
 			if err != nil || before != after {
 				t.Fatalf("state changed from %+v to %+v: %v", before, after, err)
 			}
+			assertPackageAnalyticsRetained(t, p.control)
 		})
+	}
+}
+
+func seedPackageAnalytics(t *testing.T, d controller) {
+	t.Helper()
+	writePackageFixture(t, d.dir, "config.yml", "version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n")
+	if code := installedStats(context.Background(), d, &fakeLaunch{}, []string{"enable"}, io.Discard, os.Stderr); code != 0 {
+		t.Fatalf("enable analytics: %d", code)
+	}
+	addr, stop := startAnalyticsFixture(t, d)
+	sendAnalyticsFixtureQuery(t, addr)
+	if result := stop(); result.code != 0 || result.diagnostics != "" {
+		t.Fatalf("flush analytics fixture: %+v", result)
+	}
+}
+
+func assertPackageAnalyticsRetained(t *testing.T, d controller) {
+	t.Helper()
+	var history strings.Builder
+	ctx := context.Background()
+	l := &fakeLaunch{}
+	if code := installedStats(ctx, d, l, []string{"history", "--json"}, &history, os.Stderr); code != 0 || !strings.Contains(history.String(), "record.test") {
+		t.Fatalf("analytics history lost: %d %s", code, history.String())
+	}
+	var status strings.Builder
+	if code := installedStats(ctx, d, l, []string{"status", "--json"}, &status, os.Stderr); code != 0 || !strings.Contains(status.String(), `"desired_enabled":true`) {
+		t.Fatalf("analytics preference lost: %d %s", code, status.String())
 	}
 }
 

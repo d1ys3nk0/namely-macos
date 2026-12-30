@@ -301,11 +301,16 @@ func launch(args ...string) ([]byte, error) {
 	return b, nil
 }
 
+var errLaunchAbsent = errors.New("Namely launch job is not registered")
 var launchPID = regexp.MustCompile(`(?m)^\s*pid = ([0-9]+)\s*$`)
 
 func (l systemLaunch) runningPID() (int, error) {
 	b, err := launch("print", "system/"+daemonLabel)
 	if err != nil {
+		var status *exec.ExitError
+		if errors.As(err, &status) && status.ExitCode() == 113 {
+			return 0, fmt.Errorf("%w: %w", errLaunchAbsent, err)
+		}
 		return 0, err
 	}
 	m := launchPID.FindSubmatch(b)
@@ -325,13 +330,15 @@ func (l systemLaunch) stop() error {
 }
 
 type readinessRecord struct {
-	PID  int    `json:"pid"`
-	Lock string `json:"lock"`
+	PID       int    `json:"pid"`
+	Lock      string `json:"lock"`
+	Analytics *bool  `json:"analytics,omitempty"`
 }
 type readiness struct {
-	dir  string
-	file *os.File
-	pid  int
+	dir       string
+	file      *os.File
+	pid       int
+	analytics *bool
 }
 
 func newReadiness(dir string, pid int) (*readiness, error) {
@@ -356,11 +363,11 @@ func newReadiness(dir string, pid int) (*readiness, error) {
 		os.Remove(f.Name())
 		return nil, err
 	}
-	return &readiness{dir, f, pid}, nil
+	return &readiness{dir: dir, file: f, pid: pid}, nil
 }
 func (r *readiness) close() { name := r.file.Name(); r.file.Close(); os.Remove(name) }
 func (r *readiness) mark() error {
-	data, err := json.Marshal(readinessRecord{r.pid, filepath.Base(r.file.Name())})
+	data, err := json.Marshal(readinessRecord{r.pid, filepath.Base(r.file.Name()), r.analytics})
 	if err != nil {
 		return err
 	}
@@ -380,25 +387,29 @@ func (r *readiness) mark() error {
 	return os.Rename(name, filepath.Join(r.dir, "ready"))
 }
 func (l systemLaunch) ready(pid int) bool {
+	_, ready := l.readiness(pid)
+	return ready
+}
+func (l systemLaunch) readiness(pid int) (readinessRecord, bool) {
 	b, err := os.ReadFile(filepath.Join(l.dir, "ready"))
 	if err != nil {
-		return false
+		return readinessRecord{}, false
 	}
 	var record readinessRecord
 	if json.Unmarshal(b, &record) != nil || record.PID != pid || !strings.HasPrefix(record.Lock, ".ready-lock-") || filepath.Base(record.Lock) != record.Lock {
-		return false
+		return readinessRecord{}, false
 	}
 	f, err := os.Open(filepath.Join(l.dir, record.Lock))
 	if err != nil {
-		return false
+		return readinessRecord{}, false
 	}
 	defer f.Close()
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err == nil {
 		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		return false
+		return readinessRecord{}, false
 	}
-	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	return record, errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
 }
 
 type readyWriter struct {
@@ -495,13 +506,14 @@ func runDaemon(ctx context.Context, d controller, out, errout io.Writer, interva
 	}
 	return code
 }
-func serveWithReadiness(ctx context.Context, d controller, out, errout io.Writer, serve func(context.Context, io.Writer) int) int {
+func serveWithReadiness(ctx context.Context, d controller, out, errout io.Writer, enabled *bool, serve func(context.Context, io.Writer) int) int {
 	r, err := newReadiness(d.dir, os.Getpid())
 	if err != nil {
 		fmt.Fprintf(errout, "readiness unavailable: %v; service continues unready\n", err)
 		return serve(ctx, out)
 	}
 	defer r.close()
+	r.analytics = enabled
 	return serve(ctx, readyWriter{out, r, errout})
 }
 func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
@@ -509,9 +521,21 @@ func daemonMain(ctx context.Context, d controller, out, errout io.Writer) int {
 		d.dns = &dnsOwner{dir: d.dir, prefs: newSystemDNSPreferences()}
 	}
 	return runDaemon(ctx, d, out, errout, time.Second, func(ctx context.Context) int {
-		return serveWithReadiness(ctx, d, out, errout, func(ctx context.Context, w io.Writer) int {
-			return cli.Run(ctx, []string{"serve", "-config", filepath.Join(d.dir, "config.yml"), "-listen", "127.0.0.1:53"}, w, errout, version)
-		})
+		return serveInstalledDNS(ctx, d, "127.0.0.1:53", out, errout)
+	})
+}
+func serveInstalledDNS(ctx context.Context, d controller, listen string, out, errout io.Writer) int {
+	p := analyticsPaths{d.dir}
+	enabled, err := p.desired()
+	if err != nil {
+		fmt.Fprintln(errout, "analytics unavailable:", err)
+	}
+	args := []string{"serve", "-config", filepath.Join(d.dir, "config.yml"), "-listen", listen}
+	if enabled {
+		args = append(args, "--stats-dir", p.store())
+	}
+	return serveWithReadiness(ctx, d, out, errout, &enabled, func(ctx context.Context, w io.Writer) int {
+		return cli.RunProcess(ctx, args, w, errout, version)
 	})
 }
 func daemonControl(ctx context.Context, args []string, out, errout io.Writer) int {
